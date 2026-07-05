@@ -743,12 +743,32 @@ class ROBLOX_FLATTEN_OT_bake(Operator):
     # ------------------------------------------------------------------ #
     @classmethod
     def poll(cls, context):
-        props = context.scene.roblox_flatten_props
-        return not props.is_running
+        # Always clickable.  Guarding on ``is_running`` here means a run that
+        # errored out before it could reset the flag would permanently disable
+        # the button -- the exact "clicking Start does nothing" symptom.
+        return True
+
+    # ------------------------------------------------------------------ #
+    def invoke(self, context, event):
+        # Buttons invoke operators; a modal operator that adds a timer must be
+        # started from invoke with a valid window in context.
+        Utils.log("Start pressed (invoke).")
+        return self.execute(context)
 
     # ------------------------------------------------------------------ #
     def execute(self, context):
         props = context.scene.roblox_flatten_props
+        Utils.log("execute() entered.")
+
+        # A previous run may have left this stuck True (e.g. it crashed before
+        # _finish ran), which would keep the UI in a wedged state.  Reset it.
+        props.is_running = False
+        props.cancel_requested = False
+
+        if context.window is None:
+            self.report({"ERROR"}, "Run this from the 3D Viewport (needs a window).")
+            Utils.log("No context.window -- aborting.")
+            return {"CANCELLED"}
 
         # Validate the output folder.
         folder = bpy.path.abspath(props.output_folder)
@@ -985,8 +1005,9 @@ class ROBLOX_FLATTEN_PT_panel(Panel):
         # ---- action buttons --------------------------------------------
         row = layout.row(align=True)
         start = row.row(align=True)
-        start.enabled = not props.is_running
-        start.operator("roblox_flatten.bake", text="Start", icon="RENDER_STILL")
+        start.enabled = True  # always clickable; execute() self-resets stuck state
+        label = "Working..." if props.is_running else "Start"
+        start.operator("roblox_flatten.bake", text=label, icon="RENDER_STILL")
 
         cancel = row.row(align=True)
         cancel.enabled = props.is_running

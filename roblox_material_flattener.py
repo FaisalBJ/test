@@ -285,20 +285,12 @@ class MemoryManager:
     # ------------------------------------------------------------------ #
     @staticmethod
     def free_gpu():
-        """Ask Blender to release cached GPU/render resources."""
-        try:
-            bpy.ops.wm.memory_statistics()  # cheap, forces some cleanup accounting
-        except Exception:
-            pass
-        # Free Cycles' render engine buffers if the free_blender_memory option
-        # is available on this build.
-        try:
-            for scene in bpy.data.scenes:
-                if hasattr(scene, "cycles"):
-                    # Toggling nothing, but touching the engine encourages release.
-                    pass
-        except Exception:
-            pass
+        """
+        Placeholder kept for API symmetry.  We intentionally do NOT call render
+        operators here -- invoking ops mid-bake is a crash risk.  Blender frees
+        Cycles render buffers itself between bake operator calls.
+        """
+        return
 
 
 # ============================================================================= #
@@ -414,13 +406,10 @@ class BakeManager:
 
         render.engine = "CYCLES"
 
-        # Prefer GPU when a compute device is configured; harmless otherwise.
-        try:
-            prefs = bpy.context.preferences.addons.get("cycles")
-            if prefs and prefs.preferences.compute_device_type not in {"", "NONE"}:
-                scene.cycles.device = "GPU"
-        except Exception:
-            pass
+        # NOTE: we deliberately do NOT force GPU here.  Repeatedly baking 1500
+        # materials on the GPU (with the constant image create/destroy churn) is
+        # a common source of driver crashes.  We leave the user's device as-is;
+        # a flat single-sample colour bake is fast on CPU anyway.
 
         # DIFFUSE bake with ONLY the colour pass -> no direct / indirect light.
         scene.cycles.bake_type = "DIFFUSE"
@@ -703,6 +692,18 @@ class ROBLOX_FLATTEN_Properties(PropertyGroup):
         default=True,
     )
 
+    batch_size: IntProperty(
+        name="Batch Size Per Run",
+        description=(
+            "Maximum number of materials to bake each time Start is pressed. "
+            "Already-flattened materials are skipped, so pressing Start again "
+            "resumes with the next chunk. Lower this if Blender struggles"
+        ),
+        default=200,
+        min=1,
+        max=100000,
+    )
+
     # ---- runtime / read-only progress state -----------------------------
     is_running: BoolProperty(default=False)
     cancel_requested: BoolProperty(default=False)
@@ -720,8 +721,21 @@ class ROBLOX_FLATTEN_Properties(PropertyGroup):
 
 
 # ============================================================================= #
-#  The modal operator  -- runs the queue without freezing the UI
+#  The bake operator  -- BLOCKING single pass (stable; no modal + ops.bake mix)
 # ============================================================================= #
+#
+#  Why blocking instead of modal?
+#  ------------------------------
+#  Running ``bpy.ops.object.bake`` from inside a modal timer event, together
+#  with the constant image/mesh create-and-purge churn, is a well known cause
+#  of hard Blender crashes.  A plain blocking loop inside a single operator
+#  ``execute`` is dramatically more stable.  The UI is frozen while it runs, but
+#  progress is written to the console and the mouse cursor shows a progress bar.
+#
+#  ``batch_size`` lets very large scenes be processed in chunks: each Start
+#  press bakes up to ``batch_size`` still-unflattened materials, so you can run
+#  it repeatedly and it simply resumes where it left off (already-flattened
+#  materials are skipped).
 
 
 class ROBLOX_FLATTEN_OT_bake(Operator):
@@ -731,46 +745,20 @@ class ROBLOX_FLATTEN_OT_bake(Operator):
     bl_label = "Flatten Materials"
     bl_options = {"REGISTER"}
 
-    _timer = None
-    _queue = None
-    _index = 0
-    _start_time = 0.0
-    _bake_manager = None
-    _succeeded = 0
-    _failed = 0
-    _skipped = 0
-
     # ------------------------------------------------------------------ #
     @classmethod
     def poll(cls, context):
-        # Always clickable.  Guarding on ``is_running`` here means a run that
-        # errored out before it could reset the flag would permanently disable
-        # the button -- the exact "clicking Start does nothing" symptom.
+        # Always clickable; execute() self-resets any stuck state.
         return True
-
-    # ------------------------------------------------------------------ #
-    def invoke(self, context, event):
-        # Buttons invoke operators; a modal operator that adds a timer must be
-        # started from invoke with a valid window in context.
-        Utils.log("Start pressed (invoke).")
-        return self.execute(context)
 
     # ------------------------------------------------------------------ #
     def execute(self, context):
         props = context.scene.roblox_flatten_props
         Utils.log("execute() entered.")
 
-        # A previous run may have left this stuck True (e.g. it crashed before
-        # _finish ran), which would keep the UI in a wedged state.  Reset it.
-        props.is_running = False
         props.cancel_requested = False
 
-        if context.window is None:
-            self.report({"ERROR"}, "Run this from the 3D Viewport (needs a window).")
-            Utils.log("No context.window -- aborting.")
-            return {"CANCELLED"}
-
-        # Validate the output folder.
+        # Validate output folder.
         folder = bpy.path.abspath(props.output_folder)
         if not folder:
             self.report({"ERROR"}, "Please choose an output folder.")
@@ -781,174 +769,99 @@ class ROBLOX_FLATTEN_OT_bake(Operator):
             self.report({"ERROR"}, "Cannot create output folder: {}".format(exc))
             return {"CANCELLED"}
 
-        # Build the unique-material queue.
+        # Collect the unique-material queue.
         Utils.log("Collecting unique materials...")
-        self._queue = MaterialManager.collect_unique_materials()
-        if not self._queue:
+        queue = MaterialManager.collect_unique_materials()
+        if not queue:
             self.report({"WARNING"}, "No bakeable Principled materials found.")
             return {"CANCELLED"}
+        Utils.log("Found {} unique materials.".format(len(queue)))
 
-        Utils.log("Found {} unique materials to flatten.".format(len(self._queue)))
-
-        # Prepare the bake environment.
-        self._bake_manager = BakeManager(
+        # Set up the bake environment.
+        manager = BakeManager(
             resolution=props.resolution,
             output_folder=folder,
             overwrite=props.overwrite,
             replace_trees=props.replace_trees,
         )
         try:
-            self._bake_manager.setup()
+            manager.setup()
         except Exception as exc:
-            Utils.log("Failed to set up bake environment: {}".format(exc))
+            Utils.log("Bake setup failed: {}".format(exc))
             self.report({"ERROR"}, "Bake setup failed: {}".format(exc))
             return {"CANCELLED"}
 
-        # Initialise runtime state.
-        self._index = 0
-        self._succeeded = 0
-        self._failed = 0
-        self._skipped = 0
-        self._start_time = time.time()
+        # Runtime counters.
+        succeeded = skipped = failed = 0
+        total = len(queue)
+        batch_limit = max(1, int(props.batch_size))
+        processed_this_run = 0
+        start_time = time.time()
 
-        props.is_running = True
-        props.cancel_requested = False
-        props.total_count = len(self._queue)
-        props.current_index = 0
-        props.progress = 0.0
-        props.status_line = "Starting..."
-
-        # Kick off the modal timer -- one material processed per timer tick.
         wm = context.window_manager
-        self._timer = wm.event_timer_add(0.05, window=context.window)
-        wm.modal_handler_add(self)
-        wm.progress_begin(0, len(self._queue))
-        return {"RUNNING_MODAL"}
-
-    # ------------------------------------------------------------------ #
-    def modal(self, context, event):
-        props = context.scene.roblox_flatten_props
-
-        # Handle a cancel request from the UI button.
-        if props.cancel_requested:
-            self._finish(context, cancelled=True)
-            return {"CANCELLED"}
-
-        if event.type == "ESC":
-            props.cancel_requested = True
-            return {"RUNNING_MODAL"}
-
-        if event.type != "TIMER":
-            return {"PASS_THROUGH"}
-
-        # ---- process exactly one material per timer tick ----------------
-        if self._index >= len(self._queue):
-            self._finish(context, cancelled=False)
-            return {"FINISHED"}
-
-        material, source_obj = self._queue[self._index]
-        props.current_material = material.name
-        props.current_object = source_obj.name
+        wm.progress_begin(0, total)
+        props.is_running = True
 
         try:
-            if MaterialManager.already_flattened(material):
-                Utils.log("Already flattened, skipping '{}'.".format(material.name))
-                self._skipped += 1
-            else:
+            for index, (material, source_obj) in enumerate(queue):
+                wm.progress_update(index)
+                props.current_index = index
+                props.current_material = material.name
+                props.current_object = source_obj.name
+
+                # Skip anything already flattened by a previous run.
+                if MaterialManager.already_flattened(material):
+                    skipped += 1
+                    continue
+
+                # Respect the per-run batch cap so huge scenes stay responsive
+                # (run Start again to continue with the next chunk).
+                if processed_this_run >= batch_limit:
+                    Utils.log(
+                        "Batch limit ({}) reached -- press Start again to "
+                        "continue.".format(batch_limit)
+                    )
+                    break
+
                 Utils.log(
                     "Baking [{}/{}] '{}' (object '{}')".format(
-                        self._index + 1, len(self._queue),
-                        material.name, source_obj.name,
+                        index + 1, total, material.name, source_obj.name
                     )
                 )
-                result = self._bake_manager.bake_material(material, source_obj)
-                if result is None:
-                    self._skipped += 1
-                else:
-                    self._succeeded += 1
-        except Exception as exc:
-            # Never abort the queue on a single failure.
-            self._failed += 1
-            Utils.log("ERROR baking '{}': {}".format(material.name, exc))
-            import traceback
-            traceback.print_exc()
+                try:
+                    result = manager.bake_material(material, source_obj)
+                    if result is None:
+                        skipped += 1
+                    else:
+                        succeeded += 1
+                except Exception as exc:
+                    # A single failure never aborts the queue.
+                    failed += 1
+                    Utils.log("ERROR baking '{}': {}".format(material.name, exc))
+                    import traceback
+                    traceback.print_exc()
 
-        # ---- advance + update progress ----------------------------------
-        self._index += 1
-        self._update_progress(context)
-        context.window_manager.progress_update(self._index)
-
-        # Force a redraw of the sidebar so the progress bar animates.
-        self._tag_redraw(context)
-        return {"RUNNING_MODAL"}
-
-    # ------------------------------------------------------------------ #
-    def _update_progress(self, context):
-        props = context.scene.roblox_flatten_props
-        total = len(self._queue)
-        done = self._index
-
-        props.current_index = done
-        props.progress = done / total if total else 0.0
-
-        elapsed = time.time() - self._start_time
-        props.elapsed_str = Utils.format_time(elapsed)
-
-        if done > 0:
-            per_item = elapsed / done
-            remaining = per_item * (total - done)
-            props.remaining_str = Utils.format_time(remaining)
-        else:
-            props.remaining_str = "--:--"
-
-        props.status_line = "{}/{}  ok:{}  skip:{}  fail:{}".format(
-            done, total, self._succeeded, self._skipped, self._failed
-        )
-
-    # ------------------------------------------------------------------ #
-    def _tag_redraw(self, context):
-        """Redraw the N-panel so progress is visible during the modal run."""
-        try:
-            for area in context.screen.areas:
-                if area.type == "VIEW_3D":
-                    area.tag_redraw()
-        except Exception:
-            pass
-
-    # ------------------------------------------------------------------ #
-    def _finish(self, context, cancelled):
-        """Tear everything down and report the summary."""
-        wm = context.window_manager
-        if self._timer is not None:
-            wm.event_timer_remove(self._timer)
-            self._timer = None
-        try:
-            wm.progress_end()
-        except Exception:
-            pass
-
-        if self._bake_manager is not None:
+                processed_this_run += 1
+        finally:
             try:
-                self._bake_manager.teardown()
+                manager.teardown()
             except Exception as exc:
                 Utils.log("Teardown warning: {}".format(exc))
-            self._bake_manager = None
+            MemoryManager.purge_orphans()
+            wm.progress_end()
+            props.is_running = False
 
-        # Final orphan purge for good measure.
-        MemoryManager.purge_orphans()
-
-        props = context.scene.roblox_flatten_props
-        props.is_running = False
-        props.cancel_requested = False
-
-        summary = "Flatten {} -- ok:{} skip:{} fail:{} (elapsed {})".format(
-            "cancelled" if cancelled else "complete",
-            self._succeeded, self._skipped, self._failed, props.elapsed_str,
+        elapsed = time.time() - start_time
+        props.progress = 1.0
+        props.elapsed_str = Utils.format_time(elapsed)
+        props.remaining_str = "0:00"
+        summary = "Flatten done -- ok:{} skip:{} fail:{} (elapsed {})".format(
+            succeeded, skipped, failed, props.elapsed_str
         )
         props.status_line = summary
         Utils.log(summary)
         self.report({"INFO"}, summary)
-        self._tag_redraw(context)
+        return {"FINISHED"}
 
 
 # ============================================================================= #
@@ -995,6 +908,8 @@ class ROBLOX_FLATTEN_PT_panel(Panel):
         col = layout.column(align=True)
         col.prop(props, "output_folder")
         col.prop(props, "resolution")
+
+        col.prop(props, "batch_size")
 
         box = layout.box()
         box.prop(props, "overwrite")

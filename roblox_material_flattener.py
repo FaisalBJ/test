@@ -187,13 +187,59 @@ class NodeManager:
 
     # ------------------------------------------------------------------ #
     @staticmethod
+    def collect_upstream(socket):
+        """Every node reachable upstream from *socket*."""
+        found = set()
+        stack = [link.from_node for link in socket.links]
+        while stack:
+            node = stack.pop()
+            if node in found:
+                continue
+            found.add(node)
+            for inp in node.inputs:
+                for link in inp.links:
+                    stack.append(link.from_node)
+        return found
+
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def nodes_safe_to_delete(node_tree, base_input):
+        """
+        Return the nodes that fed *base_input* EXCLUSIVELY and are therefore safe
+        to remove.  Anything still reachable from any other socket (Normal,
+        Roughness, Alpha, ...) is preserved.
+        """
+        base_branch = NodeManager.collect_upstream(base_input)
+        if not base_branch:
+            return set()
+
+        keep = set()
+        for node in node_tree.nodes:
+            # Nodes inside the branch only survive if something OUTSIDE the
+            # branch reaches them -- the walk below discovers exactly that.
+            if node in base_branch:
+                continue
+            for socket in node.inputs:
+                if socket == base_input:
+                    continue
+                keep |= NodeManager.collect_upstream(socket)
+
+        doomed = base_branch - keep
+        return {
+            n for n in doomed
+            if n.type not in {"BSDF_PRINCIPLED", "OUTPUT_MATERIAL"}
+        }
+
+    # ------------------------------------------------------------------ #
+    @staticmethod
     def replace_base_color(material, principled, image):
         """
-        Rebuild the material so that only *image* feeds the Base Color input.
+        Rebuild the material so that ONLY *image* feeds the Base Color input.
 
-        The old Base Color source graph is disconnected (but NOT deleted -- other
-        sockets may still reference those nodes; Blender's orphan purge removes
-        anything that becomes truly unused).  Every other socket is preserved.
+        The old Base Color chain is disconnected and then deleted -- but only the
+        nodes that fed Base Color and nothing else.  Any node still needed by
+        another socket is left untouched, so Normal / Metallic / Roughness /
+        Alpha / Emission keep working exactly as before.
         """
         node_tree = material.node_tree
         nodes = node_tree.nodes
@@ -201,21 +247,37 @@ class NodeManager:
 
         base_input = principled.inputs.get("Base Color")
         if base_input is None:
-            return
+            Utils.log("  '{}' has no Base Color socket.".format(material.name))
+            return None
+
+        # Work out what can be removed BEFORE cutting the links (afterwards the
+        # branch would look unreferenced and we could not tell them apart).
+        doomed = NodeManager.nodes_safe_to_delete(node_tree, base_input)
 
         # Disconnect whatever currently drives Base Color.
         for link in list(base_input.links):
             links.remove(link)
+
+        # Remove the now-dead chain so the graph really is flat.
+        for node in doomed:
+            try:
+                nodes.remove(node)
+            except (RuntimeError, ReferenceError):
+                pass
 
         # Create the permanent, flattened Base Color texture node.
         tex_node = nodes.new("ShaderNodeTexImage")
         tex_node.name = NodeManager.FINAL_NODE_TAG
         tex_node.label = "Roblox Flattened Base Color"
         tex_node.image = image
+        # Offset far enough that the new node can never land exactly on top of
+        # an existing one (which looks like "nothing happened").
         tex_node.location = (
-            principled.location.x - 400.0,
-            principled.location.y,
+            principled.location.x - 700.0,
+            principled.location.y + 300.0,
         )
+        tex_node.width = 240.0
+
         # Non colour-data would wash the texture out; Base Color is colour data.
         try:
             tex_node.image.colorspace_settings.name = "sRGB"
@@ -223,6 +285,11 @@ class NodeManager:
             pass
 
         links.new(tex_node.outputs["Color"], base_input)
+
+        # Verify the rewire actually took effect rather than assuming it did.
+        if not base_input.is_linked:
+            Utils.log("  WARNING: relink failed for '{}'.".format(material.name))
+            return None
         return tex_node
 
 
@@ -350,9 +417,13 @@ class MaterialManager:
         if base is None or not base.is_linked:
             return False
         from_node = base.links[0].from_node
+        # Blender may append ".001" to a node name, so match by prefix.  Also
+        # require nothing feeding the Vector input -- a flattened node is fed by
+        # nothing at all.
         return (
             from_node.type == "TEX_IMAGE"
-            and from_node.name == NodeManager.FINAL_NODE_TAG
+            and from_node.name.startswith(NodeManager.FINAL_NODE_TAG)
+            and not from_node.inputs["Vector"].is_linked
         )
 
 
@@ -629,8 +700,9 @@ class BakeManager:
     # ------------------------------------------------------------------ #
     def _load_saved_png(self, path, material):
         """Load the on-disk PNG into a fresh image data-block."""
-        image = bpy.data.images.load(path, check_existing=False)
-        image.name = "{}_BaseColor".format(Utils.sanitize_filename(material.name))
+        # check_existing=True so a PNG reused by several materials produces ONE
+        # datablock instead of hundreds of duplicates.
+        image = bpy.data.images.load(path, check_existing=True)
         try:
             image.colorspace_settings.name = "sRGB"
         except (TypeError, RuntimeError):
